@@ -7,12 +7,15 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+use es8311::Es8311;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::Flex;
 use esp_hal::i2c::master::I2c;
-use esp_hal::{i2c, main, peripherals};
-use log::error;
+use esp_hal::i2s::master::{Channels, I2s, TdmConfig};
+use esp_hal::time::Rate;
+use esp_hal::{dma_rx_stream_buffer, i2c, main, peripherals};
+use log::{error, info, warn};
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -67,27 +70,48 @@ fn main() -> ! {
         .with_sda(peripherals.GPIO4)
         .with_scl(peripherals.GPIO5);
 
-    let addr = 0x1a;
-    i2c.write(addr, &[0x23, 0x80]).unwrap(); // master clock
-    i2c.write(addr, &[0x22, 0x0b]).unwrap(); // 48khz
-    i2c.write(addr, &[0x29, 0xe8]).unwrap(); // enable tdm dai stereo i2s
+    let delay = Delay::new();
+    let addr = 0x18;
 
-    i2c.write(addr, &[0x60, 0xc4]).unwrap(); // mute aux l
-    i2c.write(addr, &[0x61, 0xc4]).unwrap(); // mute aux r
-    i2c.write(addr, &[0x33, 0x01]).unwrap(); // auxl to input mixer l
-    i2c.write(addr, &[0x34, 0x01]).unwrap(); // auxr to input mixer r
-    i2c.write(addr, &[0x65, 0xa8]).unwrap(); // enable input mixer l
-    i2c.write(addr, &[0x66, 0xa8]).unwrap(); // enable input mixer r
-    i2c.write(addr, &[0x67, 0xf0]).unwrap(); // mute adc l
-    i2c.write(addr, &[0x68, 0xf0]).unwrap(); // mute adc r
+    panic!();
 
-    i2c.write(addr, &[0x60, 0x84]).unwrap(); // unmute aux l
-    i2c.write(addr, &[0x61, 0x84]).unwrap(); // unmute aux r
-    i2c.write(addr, &[0x67, 0xa0]).unwrap(); // unmute adc l
-    i2c.write(addr, &[0x68, 0xa0]).unwrap(); // unmute adc r
+    let i2s = I2s::new(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        TdmConfig::new_tdm_philips()
+            .with_sample_rate(Rate::from_khz(48))
+            .with_data_format(esp_hal::i2s::master::DataFormat::Data16Channel16)
+            .with_endianness(esp_hal::i2s::master::Endianness::LittleEndian)
+            .with_channels(Channels::STEREO),
+    )
+    .unwrap();
+    let i2s_rx = i2s
+        .i2s_rx
+        .with_bclk(peripherals.GPIO6)
+        .with_ws(peripherals.GPIO12)
+        .with_din(peripherals.GPIO13)
+        .build();
+
+    let rx_buffer = dma_rx_stream_buffer!(4 * 4092, 256);
+    let mut transfer = i2s_rx.read(rx_buffer).unwrap();
+    let mut rcv = [0u8; 100000];
 
     esp_alloc::heap_allocator!(size: 64000);
-    panic!()
+
+    let mut count = 0;
+    loop {
+        let avail = transfer.available_bytes();
+
+        if avail > 0 && (avail & 0b11) == 0 {
+            transfer.pop(&mut rcv[..avail]);
+            if count == 5 {
+                warn!("avail {}", avail);
+                info!("{:?}", &rcv[..avail]);
+                panic!()
+            }
+            count += 1;
+        }
+    }
 
     // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.1.0/examples
 }

@@ -1,0 +1,6 @@
+[
+  {
+    "type": "EnvelopeWah",
+    "arguments": [600, 1000, 5, 10, 250, 2]
+  }
+]

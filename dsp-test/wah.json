@@ -1,0 +1,10 @@
+[
+  {
+    "type": "Dynamics",
+    "arguments": [1, 50.0, -6, 3.4, 6, 5, 1, 0.0]
+  },
+  {
+    "type": "EnvelopeWah",
+    "arguments": [600, 1000, 5, 50, 250, 1]
+  }
+]
