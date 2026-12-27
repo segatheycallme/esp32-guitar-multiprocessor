@@ -5,17 +5,20 @@
     reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
     holding buffers for the duration of a data transfer."
 )]
+#![allow(
+    renamed_and_removed_lints,
+    reason = "nightly clippy renamed `large_stack_frames` to `large_unopt_stack_frames`; the old name works on both"
+)]
 #![deny(clippy::large_stack_frames)]
 
-use es8311::Es8311;
+use defmt::{error, info, warn};
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
-use esp_hal::gpio::Flex;
+use esp_hal::gpio::{Flex, OutputConfig};
 use esp_hal::i2c::master::I2c;
 use esp_hal::i2s::master::{Channels, I2s, TdmConfig};
 use esp_hal::time::Rate;
 use esp_hal::{dma_rx_stream_buffer, i2c, main, peripherals};
-use log::{error, info, warn};
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -38,10 +41,13 @@ fn main() -> ! {
     // generator version: 1.3.0
     // generator parameters: --chip esp32s3 -o esp32s3-wroom-1-psram -o unstable-hal -o alloc -o log -o neovim
 
-    esp_println::logger::init_logger_from_env();
-
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+
+    // Logs on USB-Serial-JTAG. `esp_log::init_uart!` logs on UART0 instead.
+    esp_log::init_usb!(peripherals);
+
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
 
     // The following pins are used to bootstrap the chip. They are available
     // for use, but check the datasheet of the module for more information on them.
@@ -58,56 +64,56 @@ fn main() -> ! {
     let _ = peripherals.GPIO31;
     let _ = peripherals.GPIO32;
 
-    // 4 sda
-    // 5 scl
-    // 6 bck
-    // 12 ws
-    // 13 di
-    // 14 do
-
-    let mut i2c = I2c::new(peripherals.I2C0, i2c::master::Config::default())
-        .unwrap()
-        .with_sda(peripherals.GPIO4)
-        .with_scl(peripherals.GPIO5);
+    // 15 bck
+    // 16 out
+    // 17 lrc
+    // 18 sck
 
     let delay = Delay::new();
-    let addr = 0x18;
-
-    panic!();
 
     let i2s = I2s::new(
         peripherals.I2S0,
         peripherals.DMA_CH0,
         TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_khz(48))
-            .with_data_format(esp_hal::i2s::master::DataFormat::Data16Channel16)
-            .with_endianness(esp_hal::i2s::master::Endianness::LittleEndian)
+            .with_data_format(esp_hal::i2s::master::DataFormat::Data32Channel32)
+            .with_endianness(esp_hal::i2s::master::Endianness::BigEndian)
             .with_channels(Channels::STEREO),
     )
-    .unwrap();
+    .unwrap()
+    .with_mclk(peripherals.GPIO18);
+
     let i2s_rx = i2s
         .i2s_rx
-        .with_bclk(peripherals.GPIO6)
-        .with_ws(peripherals.GPIO12)
-        .with_din(peripherals.GPIO13)
+        .with_bclk(peripherals.GPIO15)
+        .with_ws(peripherals.GPIO17)
+        .with_din(peripherals.GPIO16)
         .build();
 
-    let rx_buffer = dma_rx_stream_buffer!(4 * 4092, 256);
+    let rx_buffer = dma_rx_stream_buffer!(4 * 2048, 2048);
     let mut transfer = i2s_rx.read(rx_buffer).unwrap();
-    let mut rcv = [0u8; 100000];
-
-    esp_alloc::heap_allocator!(size: 64000);
+    let mut rcv = [0u8; 4096];
+    let mut left = [0i32; 2048 >> 3];
 
     let mut count = 0;
     loop {
         let avail = transfer.available_bytes();
 
-        if avail > 0 && (avail & 0b11) == 0 {
+        if avail > 0 {
             transfer.pop(&mut rcv[..avail]);
             if count == 5 {
                 warn!("avail {}", avail);
-                info!("{:?}", &rcv[..avail]);
-                panic!()
+                for (i, byte) in left.iter_mut().enumerate() {
+                    *byte = (u32::from_be_bytes(rcv[(i * 4)..(i * 4 + 4)].try_into().unwrap())
+                        as i32)
+                        >> 8;
+                }
+                info!(
+                    "{}",
+                    ((left.iter().sum::<i32>() / 32 * 16).abs() + 1).ilog2()
+                );
+                count = 0;
+                // panic!()
             }
             count += 1;
         }
