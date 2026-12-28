@@ -11,14 +11,16 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+use core::default;
+
 use defmt::{error, info, warn};
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{Flex, OutputConfig};
+use esp_hal::gpio::{Flex, Output, OutputConfig};
 use esp_hal::i2c::master::I2c;
 use esp_hal::i2s::master::{Channels, I2s, TdmConfig};
 use esp_hal::time::Rate;
-use esp_hal::{dma_rx_stream_buffer, i2c, main, peripherals};
+use esp_hal::{dma_rx_stream_buffer, dma_tx_buffer, dma_tx_stream_buffer, i2c, main, peripherals};
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -64,12 +66,19 @@ fn main() -> ! {
     let _ = peripherals.GPIO31;
     let _ = peripherals.GPIO32;
 
-    // 15 bck
-    // 16 out
-    // 17 lrc
-    // 18 sck
+    // 10 sd
+    // 11 mc
+    // 12 bck
+    // 13 din
+    // 14 ws
 
     let delay = Delay::new();
+
+    let mut mute = Output::new(
+        peripherals.GPIO10,
+        esp_hal::gpio::Level::Low,
+        Default::default(),
+    );
 
     let i2s = I2s::new(
         peripherals.I2S0,
@@ -80,43 +89,40 @@ fn main() -> ! {
             .with_endianness(esp_hal::i2s::master::Endianness::BigEndian)
             .with_channels(Channels::STEREO),
     )
-    .unwrap()
-    .with_mclk(peripherals.GPIO18);
+    .unwrap();
+    // .with_mclk(peripherals.GPIO18);
 
-    let i2s_rx = i2s
-        .i2s_rx
-        .with_bclk(peripherals.GPIO15)
-        .with_ws(peripherals.GPIO17)
-        .with_din(peripherals.GPIO16)
+    let i2s_tx = i2s
+        .i2s_tx
+        .with_bclk(peripherals.GPIO12)
+        .with_ws(peripherals.GPIO14)
+        .with_dout(peripherals.GPIO13)
         .build();
 
-    let rx_buffer = dma_rx_stream_buffer!(4 * 2048, 2048);
-    let mut transfer = i2s_rx.read(rx_buffer).unwrap();
-    let mut rcv = [0u8; 4096];
-    let mut left = [0i32; 2048 >> 3];
+    let tx_buffer = dma_tx_stream_buffer!(16 * 64, 64);
+    const X: usize = 64;
+    let mut samples = [0u8; (X * 8)];
+    for j in 1..=(X) {
+        let val = i32::MAX / (j as i32);
+        let val = i32::MIN + val + val;
+        let bytes = val.to_be_bytes();
+        samples[(j - 1) * 8 + 0] = bytes[0];
+        samples[(j - 1) * 8 + 1] = bytes[1];
+        samples[(j - 1) * 8 + 2] = bytes[2];
+        samples[(j - 1) * 8 + 3] = bytes[3];
+        samples[(j - 1) * 8 + 4] = bytes[0];
+        samples[(j - 1) * 8 + 5] = bytes[1];
+        samples[(j - 1) * 8 + 6] = bytes[2];
+        samples[(j - 1) * 8 + 7] = bytes[3];
+    }
 
-    let mut count = 0;
+    let mut transfer = i2s_tx.write(tx_buffer).unwrap();
+
+    // delay.delay_millis(500);
+    mute.set_high();
+
     loop {
-        let avail = transfer.available_bytes();
-
-        if avail > 0 {
-            transfer.pop(&mut rcv[..avail]);
-            if count == 5 {
-                warn!("avail {}", avail);
-                for (i, byte) in left.iter_mut().enumerate() {
-                    *byte = (u32::from_be_bytes(rcv[(i * 4)..(i * 4 + 4)].try_into().unwrap())
-                        as i32)
-                        >> 8;
-                }
-                info!(
-                    "{}",
-                    ((left.iter().sum::<i32>() / 32 * 16).abs() + 1).ilog2()
-                );
-                count = 0;
-                // panic!()
-            }
-            count += 1;
-        }
+        transfer.push(&samples);
     }
 
     // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.1.0/examples
