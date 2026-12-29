@@ -11,8 +11,8 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
-use core::default;
 use core::f32::consts::PI;
+use core::{array, default};
 
 use defmt::{error, info, warn};
 use esp_hal::clock::CpuClock;
@@ -36,6 +36,9 @@ extern crate alloc;
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
+
+const I24_TO_F32: f32 = 1f32 / ((1 << 23) as f32);
+const F32_TO_I32: f32 = (1 << 31) as f32;
 
 #[allow(
     clippy::large_stack_frames,
@@ -69,35 +72,45 @@ fn main() -> ! {
     let _ = peripherals.GPIO31;
     let _ = peripherals.GPIO32;
 
+    let _delay = Delay::new();
+
+    // rx
+
+    // 15 bck
+    // 16 out
+    // 17 lrc
+    // 18 sck
+
+    let i2s0 = I2s::new(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        TdmConfig::new_tdm_philips()
+            .with_sample_rate(Rate::from_khz(48))
+            .with_data_format(esp_hal::i2s::master::DataFormat::Data32Channel32)
+            .with_endianness(esp_hal::i2s::master::Endianness::BigEndian)
+            .with_channels(Channels::STEREO),
+    )
+    .unwrap()
+    .with_mclk(peripherals.GPIO18);
+
+    let i2s_rx = i2s0
+        .i2s_rx
+        .with_bclk(peripherals.GPIO15)
+        .with_ws(peripherals.GPIO17)
+        .with_din(peripherals.GPIO16)
+        .build();
+
+    let rx_buffer = dma_rx_stream_buffer!(4 * 256, 256);
+    let mut rx_transfer = i2s_rx.read(rx_buffer).unwrap();
+    let mut rcv = [0u8; 4096];
+
+    // tx
+
     // 10 sd
     // 11 mc
     // 12 bck
     // 13 din
     // 14 ws
-
-    const X: usize = 1920;
-    let freq = 400f32;
-    let mut samples = [0i32; X];
-    for i in 0..X {
-        let a = ((i as f32) / (X as f32) * 2f32 * PI * freq / 25f32).sin() * (i32::MAX as f32);
-        // let a = ((i > (X / 2)) as i32 * 2 - 1) * i32::MAX;
-        samples[i] = a as i32 >> 4;
-    }
-    let mut bytes = [0u8; (X * 8)];
-    for i in 0..X {
-        let val_bytes = samples[i].to_le_bytes();
-        bytes[i * 8 + 0] = val_bytes[0];
-        bytes[i * 8 + 1] = val_bytes[1];
-        bytes[i * 8 + 2] = val_bytes[2];
-        bytes[i * 8 + 3] = val_bytes[3];
-        bytes[i * 8 + 4] = val_bytes[0];
-        bytes[i * 8 + 5] = val_bytes[1];
-        bytes[i * 8 + 6] = val_bytes[2];
-        bytes[i * 8 + 7] = val_bytes[3];
-        info!("{}", bytes[(i * 8)..(i * 8 + 8)]);
-    }
-
-    let delay = Delay::new();
 
     let mut mute = Output::new(
         peripherals.GPIO10,
@@ -105,9 +118,9 @@ fn main() -> ! {
         Default::default(),
     );
 
-    let i2s = I2s::new(
-        peripherals.I2S0,
-        peripherals.DMA_CH0,
+    let i2s1 = I2s::new(
+        peripherals.I2S1,
+        peripherals.DMA_CH1,
         TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_khz(48))
             .with_data_format(esp_hal::i2s::master::DataFormat::Data32Channel32)
@@ -116,26 +129,67 @@ fn main() -> ! {
     .unwrap()
     .with_mclk(peripherals.GPIO11);
 
-    let i2s_tx = i2s
+    let i2s_tx = i2s1
         .i2s_tx
         .with_bclk(peripherals.GPIO12)
         .with_ws(peripherals.GPIO14)
         .with_dout(peripherals.GPIO13)
         .build();
 
-    let tx_buffer = dma_tx_stream_buffer!(16 * 64, 64);
-    let mut transfer = i2s_tx.write(tx_buffer).unwrap();
+    let tx_buffer = dma_tx_stream_buffer!(16 * 256, 256);
+    let mut tx_transfer = i2s_tx.write(tx_buffer).unwrap();
 
     mute.set_high();
 
+    let mut samples_int = [0i32; 32];
+    let mut samples = [0f32; 32];
+    let mut bytes = [0u8; (32 * 8)];
+
     loop {
+        // rx
+        let avail = rx_transfer.available_bytes();
+
+        if avail > 0 {
+            rx_transfer.pop(&mut rcv[..avail]);
+            // warn!("avail {}", avail);
+            for (i, sample) in samples_int.iter_mut().enumerate() {
+                *sample =
+                    (u32::from_be_bytes(rcv[(i * 8)..(i * 8 + 4)].try_into().unwrap()) as i32) >> 8;
+            }
+            // panic!()
+        }
+
+        // processing
+        for (i, sample) in samples_int.iter().enumerate() {
+            samples[i] = *sample as f32 * I24_TO_F32;
+        }
+
+        for (i, sample) in samples.iter().enumerate() {
+            samples_int[i] = (*sample * F32_TO_I32) as i32 >> 3;
+        }
+
+        // export
+        for (i, sample) in samples_int.iter().enumerate() {
+            let sample_bytes = sample.to_le_bytes();
+            bytes[i * 8] = sample_bytes[0];
+            bytes[i * 8 + 1] = sample_bytes[1];
+            bytes[i * 8 + 2] = sample_bytes[2];
+            bytes[i * 8 + 3] = sample_bytes[3];
+            bytes[i * 8 + 4] = sample_bytes[0];
+            bytes[i * 8 + 5] = sample_bytes[1];
+            bytes[i * 8 + 6] = sample_bytes[2];
+            bytes[i * 8 + 7] = sample_bytes[3];
+        }
+
+        // tx
         let mut written = 0;
         while written < bytes.len() {
-            if transfer.available_bytes() > 0 {
-                let out_written = transfer.push(&bytes[written..]);
+            if tx_transfer.available_bytes() > 0 {
+                let out_written = tx_transfer.push(&bytes[written..]);
                 written += out_written;
             }
         }
+        // info!("{}", written);
     }
 
     // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.1.0/examples
