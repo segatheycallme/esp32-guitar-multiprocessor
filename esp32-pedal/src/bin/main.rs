@@ -11,19 +11,16 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
-use core::f32::consts::PI;
-use core::{array, default};
-
-use defmt::{error, info, warn};
+use alloc::boxed::Box;
+use alloc::vec;
+use defmt::error;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{Flex, Output, OutputConfig};
-use esp_hal::i2c::master::I2c;
+use esp_hal::gpio::{Flex, Output};
 use esp_hal::i2s::master::{Channels, I2s, TdmConfig};
 use esp_hal::time::Rate;
-use esp_hal::{dma_rx_stream_buffer, dma_tx_buffer, dma_tx_stream_buffer, i2c, main, peripherals};
-
-use micromath::F32Ext;
+use esp_hal::{dma_rx_stream_buffer, dma_tx_stream_buffer, main};
+use esp32_pedal::{ClippingGain, Dsp};
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -73,6 +70,12 @@ fn main() -> ! {
     let _ = peripherals.GPIO32;
 
     let _delay = Delay::new();
+    let mut dsp = Dsp {
+        fx: vec![
+            Box::new(ClippingGain::new(400.0)),
+            Box::new(ClippingGain::new(0.2)),
+        ],
+    };
 
     // rx
 
@@ -163,7 +166,7 @@ fn main() -> ! {
         for (i, sample) in samples_int.iter().enumerate() {
             samples[i] = *sample as f32 * I24_TO_F32;
         }
-
+        dsp.process_slice(&mut samples);
         for (i, sample) in samples.iter().enumerate() {
             samples_int[i] = (*sample * F32_TO_I32) as i32 >> 3;
         }
