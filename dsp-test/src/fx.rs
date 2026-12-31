@@ -185,8 +185,8 @@ impl Delay {
     pub fn new(delay: usize, mix: f32, feedback: f32) -> Self {
         Delay {
             delay,
-            xddl: VecDeque::with_capacity(delay * 2),
-            yddl: VecDeque::with_capacity(delay * 2),
+            xddl: VecDeque::with_capacity(delay + 1),
+            yddl: VecDeque::with_capacity(delay + 1),
             mix,
             fb: feedback,
         }
@@ -203,6 +203,7 @@ impl Delay {
     }
 }
 
+// TODO: switch vecdeque for ringbuffer
 impl Fx for Delay {
     fn process_one(&mut self, x: f32) -> f32 {
         let y = x * (1.0 - self.mix)
@@ -226,6 +227,7 @@ pub struct SineModulatedDelay {
     delay: usize,
     delay_depth: f32,
     period: f32,
+    frequency: f32,
     phase: f32,
     inner_delay: Delay,
 }
@@ -236,6 +238,7 @@ impl SineModulatedDelay {
             delay,
             delay_depth,
             period,
+            frequency: period.recip() * 2.0 * PI,
             phase: 0.0,
             inner_delay: Delay::new(delay, mix, feedback),
         }
@@ -246,12 +249,11 @@ impl Fx for SineModulatedDelay {
     fn process_one(&mut self, x: f32) -> f32 {
         self.inner_delay.set_delay(
             (self.delay as f32
-                - self.delay as f32
-                    * self.delay_depth
-                    * (self.phase / self.period * 2.0 * PI).sin()) as usize,
+                - self.delay as f32 * self.delay_depth * (self.phase * self.frequency).sin())
+                as usize,
         );
         let y = self.inner_delay.process_one(x);
-        self.phase = (self.phase + 1.0) % self.period;
+        self.phase = (self.phase + 1.0) % self.period; // TODO: replace modulo with subtract
         y
     }
 }
@@ -259,17 +261,21 @@ impl Fx for SineModulatedDelay {
 #[derive(Debug)]
 pub struct ArctanWaveShape {
     k: f32,
+    arctan_k_recip: f32,
 }
 
 impl ArctanWaveShape {
     pub fn new(k: f32) -> Self {
-        ArctanWaveShape { k }
+        ArctanWaveShape {
+            k,
+            arctan_k_recip: k.atan().recip(),
+        }
     }
 }
 
 impl Fx for ArctanWaveShape {
     fn process_one(&mut self, x: f32) -> f32 {
-        self.k.atan().recip() * (x * self.k).atan()
+        self.arctan_k_recip * (x * self.k).atan()
     }
 }
 
@@ -381,6 +387,7 @@ impl Dynamics {
 }
 
 // TODO: add delay
+// TODO: remove divisions
 impl Fx for Dynamics {
     fn process_one(&mut self, x: f32) -> f32 {
         let x = x * self.gain;
@@ -488,7 +495,8 @@ impl Fx for SineModulatedWah {
             self.base_freq + self.base_freq * (self.state.sin() * self.depth),
             self.q,
         );
-        self.state = (self.state + self.mod_freq * 2.0 * PI) % (2.0 * PI);
+        self.state = (self.state + self.mod_freq * 2.0 * PI) % (2.0 * PI); // TODO: switch modulo
+        // for subtract
 
         self.band_pass.process_one(x)
     }
@@ -517,6 +525,7 @@ impl EnvelopeWah {
     }
 }
 
+// TODO: remove divisions
 impl Fx for EnvelopeWah {
     fn process_one(&mut self, x: f32) -> f32 {
         let db = ((self.envelope_detector.process_one(x * self.gain)).log10() * 20.00).max(-20.0);
